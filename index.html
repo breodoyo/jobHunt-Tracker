@@ -113,6 +113,24 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
 .bar.today .dom { color: var(--accent); }
 .bar[aria-pressed="true"] .dom { text-decoration: underline; text-underline-offset: 3px; }
 .legend { margin: 10px 0 0; font-size: .78rem; color: var(--muted); }
+[hidden] { display: none !important; }
+.unlock { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; display: grid; gap: 10px; min-width: 0; }
+.unlock h2 { margin: 0; }
+.unlock p { margin: 0; font-size: .85rem; color: var(--muted); max-width: 60ch; }
+.unlock .row { display: flex; flex-wrap: wrap; gap: 10px; }
+.unlock input { flex: 1 1 200px; min-width: 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.unlock .msg { color: var(--ink); min-height: 1.2em; }
+.unlock .msg.error { color: var(--bad); }
+
+/* Backup */
+.backup { border-top: 1px solid var(--line); padding-top: 16px; display: grid; gap: 10px; }
+.backup p { margin: 0; font-size: .85rem; color: var(--muted); max-width: 60ch; }
+.backup-row { display: flex; flex-wrap: wrap; gap: 10px; }
+.btn { border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 8px 14px; font-size: .88rem; font-weight: 500; cursor: pointer; }
+.btn:hover { border-color: var(--accent); }
+.backup .msg { color: var(--ink); min-height: 1.4em; }
+.backup .msg.error { color: var(--bad); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (prefers-reduced-motion: no-preference) { .fill, .meter { transition: height .25s ease, width .25s ease; } }
 </style>
 </head>
@@ -122,6 +140,15 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
     <h1>Application tally</h1>
     <p class="status" id="status" role="status" aria-live="polite">Loading your log…</p>
   </header>
+  <form class="unlock" id="unlock" hidden>
+    <h2>Enter your passcode</h2>
+    <p>This unlocks your saved log on this device. You only enter it once per browser.</p>
+    <div class="row">
+      <input id="pass" type="password" autocomplete="current-password" aria-label="Passcode">
+      <button class="btn" type="submit">Unlock</button>
+    </div>
+    <p class="msg" id="unlockMsg" role="alert"></p>
+  </form>
 
   <section class="hero" aria-label="Applications for the selected day">
     <div class="hero-top">
@@ -164,13 +191,32 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
     </div>
     <p class="legend">Tap a bar to view or fix that day. Green bars reached the goal.</p>
   </section>
+  <section class="backup" aria-label="Backup">
+    <h2>Back up your log</h2>
+    <p>Your log saves automatically, so this is an extra copy you hold yourself. Download one now and then, and restore it here if you ever need to.</p>
+    <div class="backup-row">
+      <button class="btn" id="exportBtn" type="button">Download backup</button>
+      <button class="btn" id="importBtn" type="button">Restore from backup</button>
+      <input class="visually-hidden" id="importFile" type="file" accept="application/json,.json" tabindex="-1" aria-label="Choose a backup file">
+    </div>
+    <p class="msg" id="backupMsg" role="status" aria-live="polite"></p>
+  </section>
 </main>
 
 <script>
 (function () {
   'use strict';
 
+  /* ---------- setup: paste your two Supabase values here ---------- */
+  var SUPABASE_URL = '';   // e.g. https://abcdxyz.supabase.co
+  var SUPABASE_KEY = '';   // the anon (legacy) or publishable key. Safe to publish.
+  /* Leave both empty to run in this browser only. Never put your passcode here. */
+
   var KEY = 'application-tally-v1';
+  var PASS_KEY = 'application-tally-pass';
+  var MIGRATED_KEY = 'application-tally-migrated';
+  var cloudOn = !!(SUPABASE_URL && SUPABASE_KEY);
+
   var $ = function (id) { return document.getElementById(id); };
   var pad = function (n) { return String(n).padStart(2, '0'); };
   var toKey = function (d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
@@ -183,11 +229,15 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
   var fmtShort = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
   var fmtDow = new Intl.DateTimeFormat(undefined, { weekday: 'narrow' });
 
+  function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } }
+  function lsDel(k) { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } }
+
   var state = { days: {}, goal: 5 };
   var today = todayKey();
   var selected = today;
-  var mode = 'loading'; // loading | db | local | error
-  var coll = null;
+  var mode = 'loading'; // loading | locked | cloud | local | error
+  var pass = '';
   var dirty = new Set();
   var timers = {};
   var inflight = {};
@@ -291,16 +341,18 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
     var text, kind = '';
     if (statusKind === 'error' || statusKind === 'warn') { text = statusMsg; kind = statusKind; }
     else if (mode === 'loading') text = 'Loading your log…';
+    else if (mode === 'locked') text = 'Locked';
     else if (mode === 'local') text = 'Saved in this browser only';
     else if (dirty.size > 0) text = 'Saving…';
-    else text = 'Saved';
+    else text = 'Saved to the cloud';
     el.textContent = text;
     el.className = 'status' + (kind ? ' ' + kind : '');
   }
 
   function render() {
-    var enabled = mode === 'db' || mode === 'local';
+    var enabled = mode === 'cloud' || mode === 'local';
     var n = state.days[selected] || 0;
+    $('unlock').hidden = mode !== 'locked';
     $('count').textContent = n;
     $('dayLabel').textContent = selected === today ? 'Today' : (selected === shift(today, -1) ? 'Yesterday' : 'Earlier day');
     $('dayDate').textContent = label(selected);
@@ -321,30 +373,53 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
     $('jump').max = today;
     $('jump').disabled = !enabled;
     if (document.activeElement !== $('jump')) $('jump').value = selected;
+    $('importBtn').disabled = !enabled;
     renderStats();
     renderChart();
     updateStatus();
   }
 
-  /* ---------- storage ---------- */
+  /* ---------- this-browser storage ---------- */
 
-  function loadLocal() {
+  function readLocal() {
+    var out = { days: {}, goal: null };
     try {
-      var raw = localStorage.getItem(KEY);
-      if (!raw) return;
+      var raw = lsGet(KEY);
+      if (!raw) return out;
       var o = JSON.parse(raw);
-      var days = {};
       Object.keys(o.days || {}).forEach(function (k) {
         var v = o.days[k];
-        if (isKey(k) && Number.isFinite(v) && v > 0) days[k] = Math.min(999, Math.round(v));
+        if (isKey(k) && Number.isFinite(v) && v > 0) out.days[k] = Math.min(999, Math.round(v));
       });
-      state.days = days;
-      if (Number.isFinite(o.goal)) state.goal = Math.min(99, Math.max(1, Math.round(o.goal)));
-    } catch (e) { /* storage unavailable or unreadable: start empty */ }
+      if (Number.isFinite(o.goal)) out.goal = Math.min(99, Math.max(1, Math.round(o.goal)));
+    } catch (e) { /* unreadable: treat as empty */ }
+    return out;
+  }
+
+  function loadLocal() {
+    var l = readLocal();
+    state.days = l.days;
+    if (l.goal) state.goal = l.goal;
   }
 
   function saveLocal() {
-    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+    lsSet(KEY, JSON.stringify(state));
+  }
+
+  /* ---------- cloud storage (Supabase) ---------- */
+
+  function rpc(name, args) {
+    var headers = { 'apikey': SUPABASE_KEY, 'Content-Type': 'application/json' };
+    if (SUPABASE_KEY.indexOf('eyJ') === 0) headers['Authorization'] = 'Bearer ' + SUPABASE_KEY;
+    return fetch(SUPABASE_URL.replace(/\/+$/, '') + '/rest/v1/rpc/' + name, {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify(args)
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) { var e = new Error('auth'); e.auth = true; throw e; }
+      if (!r.ok) throw new Error('http ' + r.status);
+      return r.status === 204 ? null : r.text().then(function (t) { return t ? JSON.parse(t) : null; });
+    });
   }
 
   function currentValue(k) {
@@ -355,23 +430,18 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
     if (mode === 'local') { saveLocal(); updateStatus(); return; }
     dirty.add(k);
     clearTimeout(timers[k]);
-    timers[k] = setTimeout(function () { flush(k); }, 500);
+    timers[k] = setTimeout(function () { flush(k); }, 400);
     updateStatus();
   }
 
   function flush(k) {
-    if (!coll) return Promise.resolve();
+    if (mode !== 'cloud') return Promise.resolve();
     if (inflight[k]) { timers[k] = setTimeout(function () { flush(k); }, 300); return Promise.resolve(); }
     inflight[k] = true;
     var sent = currentValue(k);
-    var op;
-    if (k === 'goal') {
-      op = coll.doc('settings').set({ goal: sent });
-    } else {
-      var date = k.slice(2);
-      var ref = coll.doc('d-' + date);
-      op = sent > 0 ? ref.set({ date: date, count: sent }) : ref.delete();
-    }
+    var op = k === 'goal'
+      ? rpc('tracker_set_goal', { p: pass, g: sent })
+      : rpc('tracker_set_day', { p: pass, d: k.slice(2), n: sent });
     return op.then(function () {
       inflight[k] = false;
       if (currentValue(k) !== sent) {
@@ -382,25 +452,26 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
       }
       if (statusKind === 'error') statusKind = '';
       updateStatus();
-    }, function () {
+    }, function (err) {
       inflight[k] = false;
+      if (err && err.auth) { lock('Your passcode no longer matches. Enter it again to keep saving.'); return; }
       statusKind = 'error';
-      statusMsg = "Couldn't save the last change. Check your connection and try again.";
+      statusMsg = "Couldn't reach the cloud. Your change is kept on screen and will retry.";
       updateStatus();
+      clearTimeout(timers[k]);
+      timers[k] = setTimeout(function () { flush(k); }, 8000);
     });
   }
 
-  function applySnap(snap) {
+  function applyCloud(data) {
     var days = {};
     var goal = state.goal;
-    snap.docs.forEach(function (doc) {
-      var d = doc.data() || {};
-      if (doc.id === 'settings') {
-        if (Number.isFinite(d.goal)) goal = Math.min(99, Math.max(1, Math.round(d.goal)));
-      } else if (doc.id.indexOf('d-') === 0 && isKey(d.date) && Number.isFinite(d.count) && d.count > 0) {
-        days[d.date] = Math.min(999, Math.round(d.count));
-      }
+    var src = (data && data.days) || {};
+    Object.keys(src).forEach(function (k) {
+      var v = src[k];
+      if (isKey(k) && Number.isFinite(v) && v > 0) days[k] = Math.min(999, Math.round(v));
     });
+    if (data && Number.isFinite(data.goal)) goal = Math.min(99, Math.max(1, Math.round(data.goal)));
     dirty.forEach(function (k) {
       if (k === 'goal') { goal = state.goal; return; }
       var dt = k.slice(2);
@@ -408,6 +479,62 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
     });
     state.days = days;
     state.goal = goal;
+  }
+
+  function lock(message) {
+    lsDel(PASS_KEY);
+    pass = '';
+    mode = 'locked';
+    statusKind = '';
+    $('unlockMsg').textContent = message || '';
+    $('unlockMsg').className = 'msg' + (message ? ' error' : '');
+    render();
+  }
+
+  function connect(candidate) {
+    pass = candidate;
+    mode = 'loading';
+    statusKind = '';
+    render();
+    var slow = setTimeout(function () {
+      if (mode === 'loading') {
+        statusKind = 'warn';
+        statusMsg = "Can't reach your saved log yet. It will appear when the connection answers.";
+        updateStatus();
+      }
+    }, 10000);
+    rpc('tracker_get', { p: candidate }).then(function (data) {
+      clearTimeout(slow);
+      lsSet(PASS_KEY, candidate);
+      mode = 'cloud';
+      statusKind = '';
+      applyCloud(data);
+      migrateLocal(data);
+      $('unlockMsg').textContent = '';
+      render();
+    }, function (err) {
+      clearTimeout(slow);
+      if (err && err.auth) { lock('That passcode did not match. Try again.'); return; }
+      mode = 'error';
+      statusKind = 'error';
+      statusMsg = "Can't reach your saved log. Check your connection; it retries when you return to this tab.";
+      render();
+    });
+  }
+
+  // First connection only: if the cloud log is empty and this browser holds an older
+  // log, copy it up once so nothing recorded so far is lost.
+  function migrateLocal(data) {
+    if (lsGet(MIGRATED_KEY)) return;
+    lsSet(MIGRATED_KEY, '1');
+    var cloudEmpty = !data || !data.days || Object.keys(data.days).length === 0;
+    if (!cloudEmpty) return;
+    var l = readLocal();
+    var keys = Object.keys(l.days);
+    if (!keys.length) return;
+    keys.forEach(function (k) { state.days[k] = l.days[k]; changed('d:' + k); });
+    if (l.goal && l.goal !== state.goal) { state.goal = l.goal; changed('goal'); }
+    backupMsg('Copied ' + keys.length + (keys.length === 1 ? ' day' : ' days') + ' from this browser to the cloud.', false);
   }
 
   /* ---------- actions ---------- */
@@ -445,6 +572,14 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
     render();
   });
 
+  $('unlock').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var v = $('pass').value;
+    if (!v) { $('unlockMsg').textContent = 'Enter your passcode.'; $('unlockMsg').className = 'msg error'; return; }
+    $('pass').value = '';
+    connect(v);
+  });
+
   function rollover() {
     var t = todayKey();
     if (t === today) return;
@@ -453,57 +588,91 @@ h2 { margin: 0; font: 600 1rem/1.3 var(--font-display); }
     render();
   }
   setInterval(rollover, 60000);
+
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible') { rollover(); return; }
+    if (document.visibilityState === 'visible') {
+      rollover();
+      if (mode === 'error' && pass) { connect(pass); return; }
+      if (mode === 'cloud' && dirty.size === 0) {
+        rpc('tracker_get', { p: pass }).then(function (data) {
+          if (dirty.size === 0) { applyCloud(data); render(); }
+        }, function () { /* keep what is on screen */ });
+      }
+      return;
+    }
     dirty.forEach(function (k) { clearTimeout(timers[k]); flush(k); });
   });
 
+  /* ---------- backup ---------- */
+
+  function backupMsg(text, isError) {
+    var el = $('backupMsg');
+    el.textContent = text;
+    el.className = 'msg' + (isError ? ' error' : '');
+  }
+
+  $('exportBtn').addEventListener('click', function () {
+    var data = JSON.stringify({ app: 'application-tally', version: 1, exported: today, goal: state.goal, days: state.days }, null, 2);
+    var url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'application-tally-backup-' + today + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    backupMsg('Backup downloaded. Keep the file somewhere safe, such as a cloud drive.', false);
+  });
+
+  $('importBtn').addEventListener('click', function () { $('importFile').click(); });
+
+  $('importFile').addEventListener('change', function () {
+    var input = this;
+    var file = input.files && input.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var o = JSON.parse(reader.result);
+        if (!o || o.app !== 'application-tally' || !o.days || typeof o.days !== 'object') throw new Error('not a backup');
+        var count = 0;
+        Object.keys(o.days).forEach(function (k) {
+          var v = o.days[k];
+          if (isKey(k) && Number.isFinite(v) && v > 0) { state.days[k] = Math.min(999, Math.round(v)); changed('d:' + k); count++; }
+        });
+        if (Number.isFinite(o.goal)) {
+          var g = Math.min(99, Math.max(1, Math.round(o.goal)));
+          if (g !== state.goal) { state.goal = g; changed('goal'); }
+        }
+        render();
+        backupMsg('Restored ' + count + (count === 1 ? ' day' : ' days') + ' from your backup.', false);
+      } catch (e) {
+        backupMsg("That file isn't a backup from this tracker. Choose a file you downloaded with Download backup.", true);
+      }
+      input.value = '';
+    };
+    reader.onerror = function () { backupMsg("Couldn't read that file. Try again.", true); input.value = ''; };
+    reader.readAsText(file);
+  });
+
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* optional */ }
+
   /* ---------- start ---------- */
 
-  async function init() {
-    render();
-    var slow = setTimeout(function () {
-      if (mode === 'loading') {
-        statusKind = 'warn';
-        statusMsg = "Can't reach your saved log yet. It will appear when the connection answers.";
-        updateStatus();
-      }
-    }, 10000);
-
-    var db = null, uid = null;
-    try {
-      if (window.claude && window.claude.use) {
-        var parts = await Promise.all([window.claude.use('db'), window.claude.use('user')]);
-        db = parts[0];
-        uid = parts[1] ? await parts[1].id() : null;
-      }
-    } catch (e) { /* fall through to this-browser storage */ }
-
-    if (!db || !uid) {
-      clearTimeout(slow);
+  function init() {
+    if (!cloudOn) {
       loadLocal();
       mode = 'local';
-      statusKind = '';
       render();
       return;
     }
-
-    coll = db.collection('data/users/' + uid);
-    coll.onSnapshot(function (snap) {
-      clearTimeout(slow);
-      applySnap(snap);
-      if (mode === 'loading' || mode === 'error') mode = 'db';
-      if (statusKind === 'warn') statusKind = '';
-      render();
-    }, function () {
-      clearTimeout(slow);
-      if (mode === 'loading') mode = 'error';
-      statusKind = 'error';
-      statusMsg = 'Lost the connection to your saved log. Reload the page to try again.';
-      render();
-    });
+    var saved = lsGet(PASS_KEY);
+    if (saved) { connect(saved); return; }
+    mode = 'locked';
+    render();
   }
 
+  render();
   init();
 })();
 </script>
